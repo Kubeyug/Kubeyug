@@ -1,0 +1,225 @@
+# Which documentation Kubeyug collects. To add a tool or a new version, edit this
+# file and run `python3 kubeyug_docs.py build`.
+#
+# Every `quote` must appear word for word in the named source file. The build fails
+# if it doesn't, so a compatibility claim or a note can't outlive its source.
+
+tools:
+  cert-manager:
+    title: cert-manager
+    purpose: Issues and renews TLS certificates
+    version: v1.22.0
+    chart: {name: cert-manager, version: v1.22.0, ref: "oci://quay.io/jetstack/charts/cert-manager"}
+    namespace: cert-manager
+    install_flags: ["--set crds.enabled=true"]
+    sources:
+      code: {repo: cert-manager/cert-manager, ref: v1.22.0}
+      site: {repo: cert-manager/website, ref: 360e100d959f25d2f7a407103b6b75decad96daa}
+    values:
+      - {source: code, file: deploy/charts/cert-manager/values.yaml, schema: deploy/charts/cert-manager/values.schema.json}
+    chart_file: {source: code, file: deploy/charts/cert-manager/Chart.yaml}
+    not_collected: ["the optional Vault issuer subchart (separate Jetstack chart, off by default)"]
+    crds: [{source: code, glob: "deploy/crds/*.yaml"}]
+    docs:
+      - source: site
+        root: content/docs
+        site_url: https://cert-manager.io/docs/
+        exclude: ["contributing/*", "releases/release-notes/release-notes-0.*", "releases/release-notes/release-notes-1.?.md", "releases/release-notes/release-notes-1.1?.md", "releases/upgrading/upgrading-0.*", "releases/upgrading/upgrading-1.?-*", "releases/upgrading/upgrading-1.1?-*"]
+        replace: {"[[VAR::cert_manager_latest_version]]": v1.22.0}
+    kubernetes:
+      tested: ["1.34", "1.35", "1.36", "1.37"]
+      supported: ["1.34", "1.35", "1.36", "1.37", "1.38"]
+      evidence:
+        source: site
+        file: content/docs/releases/README.md
+        quote: "| [1.22][] | Dec 17, 2026 | Release of 1.24 | 1.34 → 1.38 / 4.21 → 5.0                       | 1.34 → 1.37                        |"
+    key_settings: [crds.enabled, crds.keep, replicaCount, webhook.replicaCount, config, global.leaderElection.namespace, prometheus.servicemonitor.enabled, serviceAccount.annotations]
+    notes:
+      - text: CRDs are off by default. Without crds.enabled=true, no cert-manager resource can be created.
+        source: site
+        file: content/docs/installation/helm.md
+        quote: "--set crds.enabled=true"
+      - text: To issue certificates for Envoy Gateway, turn on config.gatewayAPI.enabled. Install the Gateway API CRDs first, or restart cert-manager afterwards.
+        source: site
+        file: content/docs/usage/gateway.md
+        quote: "The Gateway API CRDs should either be installed before cert-manager starts or"
+      - text: Upgrading from 1.21, ECDSA certificates with no size set move from P-256 to P-384 the next time they are issued. Check that your CA and policies accept P-384.
+        source: site
+        file: content/docs/releases/upgrading/upgrading-1.21-1.22.md
+        quote: "**The default curve for ECDSA private keys has changed from P-256 to P-384.**"
+
+  argo-cd:
+    title: Argo CD
+    purpose: Keeps the cluster in step with Git
+    version: v3.6.7
+    chart: {name: argo-cd, version: 10.20.13, ref: "oci://ghcr.io/argoproj/argo-helm/argo-cd"}
+    namespace: argocd
+    sources:
+      code: {repo: argoproj/argo-cd, ref: v3.6.7}
+      chart: {repo: argoproj/argo-helm, ref: argo-cd-10.20.13}
+    values:
+      - {source: chart, file: charts/argo-cd/values.yaml}
+    chart_file: {source: chart, file: charts/argo-cd/Chart.yaml}
+    not_collected: ["redis-ha.* beyond what the chart itself sets (separate DandyDeveloper chart)"]
+    crds: [{source: code, glob: "manifests/crds/*-crd.yaml"}]
+    docs:
+      - source: code
+        root: docs
+        site_url: https://argo-cd.readthedocs.io/en/release-3.6/
+        includes: {pattern: '\{!\s*(\S+?)\s*!\}', folder: .}
+        exclude: ["proposals/*", "developer-guide/*", "snyk/*", "bug_triage.md", "CONTRIBUTING.md", "roadmap.md"]
+      - {source: chart, root: charts/argo-cd, include: ["README.md"]}
+    kubernetes:
+      tested: ["1.34", "1.35", "1.36", "1.37"]
+      evidence:
+        source: code
+        file: docs/operator-manual/tested-kubernetes-versions.md
+        quote: "| 3.6 | v1.37, v1.36, v1.35, v1.34 |"
+    key_settings: [global.domain, crds.install, crds.keep, global.networkPolicy.create, configs.params, configs.cm, configs.rbac, redis-ha.enabled, server.replicas, repoServer.replicas, server.httproute.enabled, dex.enabled]
+    notes:
+      - text: The default install is not highly available. High availability needs at least three worker nodes.
+        source: chart
+        file: charts/argo-cd/README.md
+        quote: "You need at least 3 worker nodes as the HA mode of redis enforces Pods to run on separate nodes."
+      - text: Since chart 10.0, network policies are created by default, which can clash with a service mesh or your own policies.
+        source: chart
+        file: charts/argo-cd/README.md
+        quote: "we changed the parameter `global.networkPolicy.create` from `false` to `true`"
+      - text: If you apply the CRDs yourself, use server-side apply. Some are too large for a normal kubectl apply.
+        source: code
+        file: docs/getting_started.md
+        quote: "exceed the 262KB annotation size limit imposed by client-side `kubectl apply`"
+
+  prometheus:
+    title: Prometheus (kube-prometheus-stack)
+    purpose: Collects metrics and sends alerts, with Grafana dashboards
+    version: v3.17.0
+    chart: {name: kube-prometheus-stack, version: 96.9.3, ref: "oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack"}
+    namespace: monitoring
+    sources:
+      chart: {repo: prometheus-community/helm-charts, ref: kube-prometheus-stack-96.9.3}
+      operator: {repo: prometheus-operator/prometheus-operator, ref: v0.96.0}
+      grafana: {repo: grafana-community/helm-charts, ref: grafana-15.5.2}
+      ksm: {repo: prometheus-community/helm-charts, ref: kube-state-metrics-9.2.0}
+      node: {repo: prometheus-community/helm-charts, ref: prometheus-node-exporter-6.0.1}
+      windows: {repo: prometheus-community/helm-charts, ref: prometheus-windows-exporter-0.14.1}
+    # The parent chart comes first: where it sets a subchart value, its default wins.
+    values:
+      - {source: chart, file: charts/kube-prometheus-stack/values.yaml}
+      - {source: grafana, file: charts/grafana/values.yaml, prefix: grafana}
+      - {source: ksm, file: charts/kube-state-metrics/values.yaml, prefix: kube-state-metrics}
+      - {source: node, file: charts/prometheus-node-exporter/values.yaml, prefix: prometheus-node-exporter}
+      - {source: windows, file: charts/prometheus-windows-exporter/values.yaml, prefix: prometheus-windows-exporter}
+    chart_file: {source: chart, file: charts/kube-prometheus-stack/Chart.yaml}
+    crds: [{source: chart, glob: "charts/kube-prometheus-stack/charts/crds/crds/*.yaml"}]
+    docs:
+      - {source: chart, root: charts/kube-prometheus-stack, include: ["README.md", "UPGRADE.md"]}
+      - {source: operator, root: Documentation, exclude: ["proposals/*", "developer/*"]}
+      - {source: grafana, root: charts/grafana, include: ["README.md"]}
+    kubernetes:
+      tested: []   # Nobody publishes a tested list for this chart, so Kubeyug says "unknown".
+      evidence:
+        source: operator
+        file: Documentation/getting-started/compatibility.md
+        quote: "prometheus-operator >= v0.84.0 requires Kubernetes >= v1.25.0"
+    key_settings: [prometheus.prometheusSpec.retention, prometheus.prometheusSpec.storageSpec, prometheus.prometheusSpec.resources, prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues, prometheus.prometheusSpec.podMonitorSelectorNilUsesHelmValues, prometheus.prometheusSpec.ruleSelectorNilUsesHelmValues, alertmanager.config, grafana.enabled, grafana.persistence.enabled, crds.enabled, crds.upgradeJob.enabled]
+    notes:
+      - text: By default Prometheus only picks up ServiceMonitors labelled for this Helm release, so other tools' metrics are silently ignored. Set the three "SelectorNilUsesHelmValues" settings to false to collect everything.
+        source: chart
+        file: charts/kube-prometheus-stack/values.yaml
+        quote: "prometheus resource to be created with selectors based on values in the helm deployment,"
+      - text: By default metrics are kept on temporary storage and are lost when the Prometheus pod is replaced. Set storageSpec to keep them.
+        source: operator
+        file: Documentation/platform/storage.md
+        quote: "which aren't persisted when the Pods are redeployed"
+      - text: Upgrading the chart does not update its CRDs. Apply them by hand first, or turn on crds.upgradeJob.enabled.
+        source: chart
+        file: charts/kube-prometheus-stack/README.md
+        quote: "CRDs created by this chart are not updated by default and should be manually updated."
+      - text: Uninstalling leaves the CRDs behind, so an old copy can clash with a later install.
+        source: chart
+        file: charts/kube-prometheus-stack/README.md
+        quote: "CRDs created by this chart are not removed by default and should be manually cleaned up:"
+
+  envoy-gateway:
+    title: Envoy Gateway
+    purpose: Routes outside traffic in, using the Gateway API that replaces Ingress
+    version: v1.10.1
+    chart: {name: gateway-helm, version: v1.10.1, ref: "oci://docker.io/envoyproxy/gateway-helm"}
+    namespace: envoy-gateway-system
+    release: eg
+    sources:
+      code: {repo: envoyproxy/gateway, ref: v1.10.1}
+    values:
+      - source: code
+        file: charts/gateway-helm/values.tmpl.yaml
+        replace: {"${GatewayImage}": "docker.io/envoyproxy/gateway:v1.10.1", "${GatewayImagePullPolicy}": IfNotPresent}
+    chart_file: {source: code, file: charts/gateway-helm/Chart.yaml}
+    crds: [{source: code, glob: "charts/gateway-helm/charts/crds/crds/**/*.yaml"}]
+    docs:
+      - source: code
+        root: site/content/en/v1.10
+        site_url: https://gateway.envoyproxy.io/v1.10/
+        exclude: ["boilerplates/*"]
+        includes: {pattern: '\{\{< boilerplate (\S+) >\}\}', folder: site/content/en/v1.10/boilerplates, suffix: .md}
+        replace: {"{{< helm-version >}}": v1.10.1, "{{< yaml-version >}}": v1.10.1}
+      - {source: code, root: site/content/en/news/releases, include: ["matrix.md"], site_url: "https://gateway.envoyproxy.io/news/releases/"}
+      - {source: code, root: release-notes, include: ["v1.10.*.yaml"]}
+    kubernetes:
+      tested: ["1.34", "1.35", "1.36", "1.37"]
+      evidence:
+        source: code
+        file: site/content/en/news/releases/matrix.md
+        quote: "| v1.10                 | **distroless-v1.40.x**      | **5ae0682e**       | **v1.6.1**          | v1.34, v1.35, v1.36, v1.37 | 2027/05/05  |"
+    key_settings: [crds.enabled, deployment.replicas, deployment.envoyGateway.resources, config.envoyGateway, config.envoyGateway.gateway.controllerName, hpa.enabled, podDisruptionBudget.minAvailable, global.imageRegistry, service.type]
+    notes:
+      - text: The chart also installs the Gateway API CRDs. If your cloud provider already manages those, check they are compatible and set crds.enabled=false.
+        source: code
+        file: site/content/en/v1.10/install/install-helm.md
+        quote: "The default Helm install applies both Gateway API CRDs and Envoy Gateway CRDs."
+      - text: Before upgrading to 1.10, upgrade the Gateway API CRDs to v1.6. Otherwise TCP and UDP routes are silently skipped.
+        source: code
+        file: site/content/en/v1.10/install/install-helm.md
+        quote: "**You must upgrade the Gateway API CRDs to v1.6 before upgrading Envoy Gateway** to avoid traffic disruption."
+
+  external-secrets:
+    title: External Secrets
+    purpose: Copies secrets from a store such as AWS Secrets Manager or Vault into Kubernetes
+    version: v3.0.0
+    chart: {name: external-secrets, version: 3.0.0, ref: "oci://ghcr.io/external-secrets/charts/external-secrets"}
+    namespace: external-secrets
+    sources:
+      code: {repo: external-secrets/external-secrets, ref: v3.0.0}
+      # The chart in the v3.0.0 tag still says 2.15.0. Chart 3.0.0 has its own tag.
+      chart: {repo: external-secrets/external-secrets, ref: helm-chart-3.0.0}
+    values:
+      - {source: chart, file: deploy/charts/external-secrets/values.yaml, schema: deploy/charts/external-secrets/values.schema.json}
+    chart_file: {source: chart, file: deploy/charts/external-secrets/Chart.yaml}
+    not_collected: ["bitwarden-sdk-server.* beyond what the chart itself sets (separate chart, off by default)"]
+    crds: [{source: code, glob: "config/crds/bases/*external-secrets.io_*.yaml"}]
+    docs:
+      - source: code
+        root: docs
+        site_url: https://external-secrets.io/latest/
+        includes: {pattern: "\\{%-?\\s*include\\s+['\"]([^'\"]+)['\"]\\s*-?%\\}", folder: docs/snippets}
+        exclude: ["contributing/*", "design/*", "eso-*.md"]
+    kubernetes:
+      tested: ["1.37"]
+      evidence:
+        source: code
+        file: docs/introduction/stability-support.md
+        quote: "| 3.0         | 1.37               | Dec 18, 2026 | Next release   |"
+    key_settings: [installCRDs, replicaCount, leaderElect, serviceAccount.annotations, scopedNamespace, scopedRBAC, processClusterExternalSecret, processClusterStore, webhook.create, certController.create, serviceMonitor.enabled]
+    notes:
+      - text: Version 3.0 removes the external-secrets.io/v1beta1 API. Move manifests and stored objects to v1 while still on 2.x.
+        source: code
+        file: docs/guides/migration-3.0.md
+        quote: "Release 3.0 finally removes the `external-secrets.io/v1beta1` API version"
+      - text: In 3.0, people with the Kubernetes edit and admin roles can no longer change secret stores or generators unless you grant it again.
+        source: code
+        file: docs/guides/migration-3.0.md
+        quote: "The Kubernetes `edit` and `admin` roles lose write access to stores and generators."
+      - text: The CRDs need server-side apply if you install them yourself.
+        source: code
+        file: docs/introduction/getting-started.md
+        quote: "Our CRDs have reached the 256KB limit!"

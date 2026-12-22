@@ -1,0 +1,4 @@
+.cache/
+kubeyug-docs.db
+kubeyug-docs.tmp
+__pycache__/
