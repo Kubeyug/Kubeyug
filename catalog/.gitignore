@@ -2,3 +2,5 @@
 kubeyug-docs.db
 kubeyug-docs.db-journal
 __pycache__/
+.venv/
+steps/

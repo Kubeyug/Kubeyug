@@ -27,6 +27,36 @@ and the settings files to a folder. It never touches your cluster itself. You ru
 
 The steps need Helm 3.13 or later.
 
+## Try it on your laptop
+
+You need git, Python 3.9+, Docker, kubectl, [Helm](https://helm.sh/docs/intro/install/) 3.13+ and
+[kind](https://kind.sigs.k8s.io/docs/user/quick-start/) 0.33 or later. On Windows, do all of this inside WSL.
+
+```bash
+# 1. Get the code
+git clone --branch docs-catalog https://github.com/Kubeyug/kubeyug
+cd kubeyug/catalog
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# 2. Start a small test cluster on Kubernetes 1.37
+kind create cluster --name kubeyug
+
+# 3. Get the steps for the lightest tool
+python3 kubeyug_docs.py plan "Install cert-manager on Kubernetes 1.37" --out steps
+
+# 4. Follow the steps from the folder that holds the settings files
+cd steps
+cat steps.md
+
+# 5. When you are done, remove the test cluster
+kind delete cluster --name kubeyug
+```
+
+Start with cert-manager, then try Argo CD. Prometheus needs the most memory. On kind, a gateway gets no public address, so
+the Let's Encrypt steps don't work there.
+
 ## Look things up
 
 ```bash
