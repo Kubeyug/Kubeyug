@@ -33,7 +33,7 @@ class Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
 Loader.add_constructor("tag:yaml.org,2002:value", lambda loader, node: node.value)
 
 CRD_FIELD_DEPTH = 6
-FORMAT = "2"  # raise this when the database layout changes, so old databases are rebuilt
+FORMAT = "3"  # raise this when the database layout changes, so old databases are rebuilt
 STOP_WORDS = set("a an and are can do does for from how i in is it my of on or set the to what when with".split())
 
 SCHEMA = """
@@ -447,6 +447,10 @@ def usable(path):
         db.close()
 
 
+def split_name(path):
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|[._-]", " ", path)
+
+
 def store(db, name, tool, info, settings, crds, fields, docs):
     for table in ("settings", "crds", "crd_fields", "docs", "search"):
         db.execute(f"DELETE FROM {table} WHERE tool = ?", (name,))
@@ -461,7 +465,9 @@ def store(db, name, tool, info, settings, crds, fields, docs):
     db.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?)", [(name, *d) for d in docs])
     crd_url = {c["name"]: c["url"] for c in crds}
     db.executemany("INSERT INTO search VALUES(?,?,?,?,?)", [
-        *[(name, "setting", s["path"], f"{s['description']}\n{s['examples']}\n{s['default'] or ''}", s["url"])
+        *[(name, "setting", s["path"],
+           # The split-up name lets "service monitor" find serviceMonitorSelector.
+           f"{s['description']}\n{s['examples']}\n{s['default'] or ''}\n{split_name(s['path'])}", s["url"])
           for s in settings],
         *[(name, "field", f"{f[0]} {f[3]}", f[6], crd_url[f[1]]) for f in fields],
         *[(name, "doc", f"{d[0]} › {d[1]}" if d[1] and d[1] != d[0] else d[0], d[2], d[4] or d[3]) for d in docs]])
