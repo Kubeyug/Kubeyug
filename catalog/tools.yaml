@@ -11,6 +11,7 @@ tools:
     version: v1.22.0
     chart: {name: cert-manager, version: v1.22.0, ref: "oci://quay.io/jetstack/charts/cert-manager"}
     namespace: cert-manager
+    releases: {repo: cert-manager/cert-manager, tag: v}   # where `plan` looks for a newer chart
     install_flags: ["--set crds.enabled=true"]
     sources:
       code: {repo: cert-manager/cert-manager, ref: v1.22.0}
@@ -54,8 +55,10 @@ tools:
     version: v3.6.7
     chart: {name: argo-cd, version: 10.20.13, ref: "oci://ghcr.io/argoproj/argo-helm/argo-cd"}
     namespace: argocd
+    releases: {repo: argoproj/argo-helm, tag: argo-cd-}   # where `plan` looks for a newer chart
+    release: argocd   # gives the names the official docs use, such as argocd-server
     sources:
-      code: {repo: argoproj/argo-cd, ref: v3.6.7}
+      code: {repo: argoproj/argo-cd, ref: v3.6.7, paths: [resource_customizations/]}
       chart: {repo: argoproj/argo-helm, ref: argo-cd-10.20.13}
     values:
       - {source: chart, file: charts/argo-cd/values.yaml}
@@ -96,6 +99,7 @@ tools:
     version: v3.17.0
     chart: {name: kube-prometheus-stack, version: 96.9.3, ref: "oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack"}
     namespace: monitoring
+    releases: {repo: prometheus-community/helm-charts, tag: kube-prometheus-stack-}   # where `plan` looks for a newer chart
     sources:
       chart: {repo: prometheus-community/helm-charts, ref: kube-prometheus-stack-96.9.3}
       operator: {repo: prometheus-operator/prometheus-operator, ref: v0.96.0}
@@ -147,9 +151,10 @@ tools:
     version: v1.10.1
     chart: {name: gateway-helm, version: v1.10.1, ref: "oci://docker.io/envoyproxy/gateway-helm"}
     namespace: envoy-gateway-system
+    releases: {repo: envoyproxy/gateway, tag: v}   # where `plan` looks for a newer chart
     release: eg
     sources:
-      code: {repo: envoyproxy/gateway, ref: v1.10.1}
+      code: {repo: envoyproxy/gateway, ref: v1.10.1, paths: [examples/kubernetes/quickstart.yaml]}
     values:
       - source: code
         file: charts/gateway-helm/values.tmpl.yaml
@@ -188,6 +193,7 @@ tools:
     version: v3.0.0
     chart: {name: external-secrets, version: 3.0.0, ref: "oci://ghcr.io/external-secrets/charts/external-secrets"}
     namespace: external-secrets
+    releases: {repo: external-secrets/external-secrets, tag: helm-chart-}   # where `plan` looks for a newer chart
     sources:
       code: {repo: external-secrets/external-secrets, ref: v3.0.0}
       # The chart in the v3.0.0 tag still says 2.15.0. Chart 3.0.0 has its own tag.

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Kubeyug docs: official docs, Helm settings and CRDs of Kubernetes tools in one place.
 
-  build                      collect everything listed in tools.yaml
+  plan REQUEST               turn a request into install steps, fetching what it needs
+  build [TOOL ...]           collect the tools listed in tools.yaml (all of them by default)
   tools                      list the collected tools and versions
   search WORDS [--tool T]    search docs, settings and CRD fields together
   setting TOOL PATH          show one Helm setting and everything below it
   crd KIND [FIELD]           show a CRD and its fields
   check KUBERNETES_VERSION   which tools are tested on that Kubernetes version
 
-Needs Python 3.9+ and PyYAML. `build` also needs git.
+Needs Python 3.9+, PyYAML and git.
 """
 import argparse
 import fnmatch
@@ -32,9 +33,11 @@ class Loader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
 Loader.add_constructor("tag:yaml.org,2002:value", lambda loader, node: node.value)
 
 CRD_FIELD_DEPTH = 6
+FORMAT = "2"  # raise this when the database layout changes, so old databases are rebuilt
 STOP_WORDS = set("a an and are can do does for from how i in is it my of on or set the to what when with".split())
 
 SCHEMA = """
+CREATE TABLE meta(format TEXT);
 CREATE TABLE tools(name TEXT PRIMARY KEY, title TEXT, purpose TEXT, version TEXT,
   chart TEXT, chart_version TEXT, info TEXT);
 CREATE TABLE settings(tool TEXT, path TEXT, type TEXT, default_value TEXT, description TEXT,
@@ -51,25 +54,48 @@ CREATE VIRTUAL TABLE search USING fts5(tool UNINDEXED, what UNINDEXED, name, bod
 
 # ---------- sources ----------
 
-def fetch(repo, ref, cache):
-    """Check out one ref of a GitHub repository and return (folder, commit)."""
+def fetch(repo, ref, paths, cache):
+    """Check out the given paths of one ref of a GitHub repository and return (folder, commit)."""
     folder = cache / f"{repo.replace('/', '__')}@{ref}"
     git = ["git", "-C", str(folder)]
-    if not (folder / ".git" / "kubeyug-done").exists():
-        folder.mkdir(parents=True, exist_ok=True)
-        subprocess.run(git + ["init", "-q"], check=True)
+    done, wanted_paths = folder / ".git" / "kubeyug-done", "\n".join(sorted(paths)) + "\n"
+    if not done.exists() or done.read_text() != wanted_paths:
+        if not (folder / ".git").exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            subprocess.run(git + ["init", "-q"], check=True)
+            subprocess.run(git + ["remote", "add", "origin", f"https://github.com/{repo}"], check=True)
+        # Only the files under `paths` are downloaded.
+        subprocess.run(git + ["sparse-checkout", "set", "--no-cone", "--stdin"], input=wanted_paths, text=True, check=True)
         refspec = ref if re.fullmatch(r"[0-9a-f]{40}", ref) else f"refs/tags/{ref}"
-        subprocess.run(git + ["fetch", "-q", "--depth", "1", f"https://github.com/{repo}", refspec], check=True)
-        subprocess.run(git + ["checkout", "-q", "--force", "FETCH_HEAD"], check=True)
-        (folder / ".git" / "kubeyug-done").touch()
+        subprocess.run(git + ["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", refspec], check=True)
+        subprocess.run(git + ["checkout", "-q", "--force", "--detach", "FETCH_HEAD"], check=True)
+        done.write_text(wanted_paths)
     commit = subprocess.run(git + ["rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     return folder, commit
 
 
+def needed_paths(tool, recipe):
+    """Return the files and folders to download, per source."""
+    paths = {key: {"/" + p for p in s.get("paths", [])} for key, s in tool["sources"].items()}
+    quoted = [*tool.get("notes", []), tool["kubernetes"]["evidence"], *recipe.get("options", {}).values(),
+              *recipe.get("first_use", [])]
+    for item in [*tool["values"], tool["chart_file"], *quoted]:
+        paths[item["source"]].add("/" + item["file"])
+        if item.get("schema"):
+            paths[item["source"]].add("/" + item["schema"])
+    for item in tool["crds"]:
+        paths[item["source"]].add("/" + item["glob"])
+    for item in tool["docs"]:
+        paths[item["source"]].update(f"/{item['root']}/{p}" for p in item.get("include", ["**"]))
+        if item.get("includes", {}).get("folder", ".") != ".":
+            paths[item["source"]].add(f"/{item['includes']['folder']}/")
+    return paths
+
+
 class Source:
-    def __init__(self, repo, ref, cache):
+    def __init__(self, repo, ref, paths, cache):
         self.repo, self.ref = repo, ref
-        self.folder, self.commit = fetch(repo, ref, cache)
+        self.folder, self.commit = fetch(repo, ref, paths, cache)
 
     def read(self, file):
         return (self.folder / file).read_text(encoding="utf-8")
@@ -269,8 +295,34 @@ def wanted(relative, spec):
 
 # ---------- build ----------
 
-def collect(name, tool, cache):
-    sources = {key: Source(s["repo"], s["ref"], cache) for key, s in tool["sources"].items()}
+def flatten(values, prefix=()):
+    """Yield (path, value) for every leaf of nested Helm values."""
+    for key, value in values.items():
+        path = prefix + (str(key).replace(".", "\\."),)
+        if isinstance(value, dict) and value:
+            yield from flatten(value, path)
+        else:
+            yield ".".join(path), value
+
+
+def check_values(name, recipe, settings):
+    """Stop the build if a recipe sets something the chart doesn't have."""
+    for option in [recipe, *recipe.get("options", {}).values()]:
+        for path, _ in flatten(option.get("values", {})):
+            parts = re.split(r"(?<!\\\\)\.", path)
+            parents = [".".join(parts[:i]) for i in range(1, len(parts))]
+            open_parent = any(p in recipe.get("open_settings", []) or
+                              (p in settings and settings[p]["default"] == "{}") for p in parents)
+            if path not in settings and not open_parent:
+                raise SystemExit(f"{name}: a recipe sets {path!r}, which the chart doesn't have")
+
+
+def collect(name, tool, recipe, cache):
+    paths = needed_paths(tool, recipe)
+    with ThreadPoolExecutor(6) as pool:
+        found = pool.map(lambda item: Source(item[1]["repo"], item[1]["ref"], paths[item[0]], cache),
+                         tool["sources"].items())
+        sources = dict(zip(tool["sources"], found))
 
     def check_quote(item, what):
         source = sources[item["source"]]
@@ -292,6 +344,11 @@ def collect(name, tool, cache):
                        "source": check_quote(kube["evidence"], "Kubernetes versions")},
         "notes": [{"text": n["text"], "source": check_quote(n, n["text"])} for n in tool.get("notes", [])],
         "key_settings": tool.get("key_settings", []), "not_collected": tool.get("not_collected", []),
+        "release": tool.get("release", name), "releases": tool.get("releases"), "chart_version": tool["chart"]["version"],
+        "recipe": {**recipe,
+                   "options": {k: {**o, "source": check_quote(o, o["title"])}
+                               for k, o in recipe.get("options", {}).items()},
+                   "first_use": [{**u, "source": check_quote(u, u["title"])} for u in recipe.get("first_use", [])]},
         "sources": {k: {"repo": s.repo, "ref": s.ref, "commit": s.commit} for k, s in sources.items()},
     }
 
@@ -317,6 +374,7 @@ def collect(name, tool, cache):
     missing = [p for p in info["key_settings"] if p not in settings]
     if missing:
         raise SystemExit(f"{name}: key_settings not found in the chart: {missing}")
+    check_values(name, recipe, settings)
 
     crds, fields = [], []
     for spec in tool["crds"]:
@@ -358,45 +416,63 @@ def collect(name, tool, cache):
 
 def build(args):
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))["tools"]
-    cache = Path(args.cache)
-    refs = {(s["repo"], s["ref"]) for t in config.values() for s in t["sources"].values()}
-    with ThreadPoolExecutor(6) as pool:
-        list(pool.map(lambda r: fetch(*r, cache), sorted(refs)))
-
-    target = Path(args.db)
-    temporary = target.with_suffix(".tmp")
-    temporary.unlink(missing_ok=True)
-    db = sqlite3.connect(temporary)
-    db.executescript(SCHEMA)
-    for name, tool in config.items():
-        info, settings, crds, fields, docs = collect(name, tool, cache)
-        db.execute("INSERT INTO tools VALUES(?,?,?,?,?,?,?)", (name, tool["title"], tool["purpose"], tool["version"],
-                   tool["chart"]["name"], tool["chart"]["version"], json.dumps(info, ensure_ascii=False)))
-        db.executemany("INSERT INTO settings VALUES(?,?,?,?,?,?,?)", [
-            (name, s["path"], s["type"], s["default"], s["description"], s["examples"], s["url"]) for s in settings])
-        db.executemany("INSERT INTO crds VALUES(?,?,?,?,?,?,?)", [
-            (name, c["kind"], c["name"], c["group"], c["scope"], json.dumps(c["versions"]), c["url"]) for c in crds])
-        db.executemany("INSERT INTO crd_fields VALUES(?,?,?,?,?,?,?,?)", [(name, *f) for f in fields])
-        db.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?)", [(name, *d) for d in docs])
-        crd_url = {c["name"]: c["url"] for c in crds}
-        db.executemany("INSERT INTO search VALUES(?,?,?,?,?)", [
-            *[(name, "setting", s["path"], f"{s['description']}\n{s['examples']}\n{s['default'] or ''}", s["url"])
-              for s in settings],
-            *[(name, "field", f"{f[0]} {f[3]}", f[6], crd_url[f[1]]) for f in fields],
-            *[(name, "doc", f"{d[0]} › {d[1]}" if d[1] and d[1] != d[0] else d[0], d[2], d[4] or d[3])
-              for d in docs]])
-        print(f"{name} {tool['version']}: {len(docs)} doc sections, {len(settings)} Helm settings, "
-              f"{len(crds)} CRDs, {len(fields)} CRD fields")
-    db.commit()
+    recipes = yaml.safe_load(Path(args.recipes).read_text(encoding="utf-8"))["tools"]
+    names = args.tools or list(config)
+    unknown = [n for n in names if n not in config]
+    if unknown:
+        raise SystemExit(f"Not in tools.yaml: {', '.join(unknown)}. Known tools: {', '.join(config)}")
+    if not usable(args.db):
+        Path(args.db).unlink(missing_ok=True)
+        with sqlite3.connect(args.db) as db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO meta VALUES(?)", (FORMAT,))
+        db.close()
+    db = sqlite3.connect(args.db)
+    for name in names:
+        with db:  # one transaction per tool, so a failed build leaves the previous copy in place
+            store(db, name, config[name], *collect(name, config[name], recipes.get(name, {}), Path(args.cache)))
     db.execute("VACUUM")
     db.close()
-    temporary.replace(target)
+
+
+def usable(path):
+    if not Path(path).exists():
+        return False
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT format FROM meta").fetchone() == (FORMAT,)
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        db.close()
+
+
+def store(db, name, tool, info, settings, crds, fields, docs):
+    for table in ("settings", "crds", "crd_fields", "docs", "search"):
+        db.execute(f"DELETE FROM {table} WHERE tool = ?", (name,))
+    db.execute("INSERT OR REPLACE INTO tools VALUES(?,?,?,?,?,?,?)", (
+        name, tool["title"], tool["purpose"], tool["version"], tool["chart"]["name"], tool["chart"]["version"],
+        json.dumps(info, ensure_ascii=False)))
+    db.executemany("INSERT INTO settings VALUES(?,?,?,?,?,?,?)", [
+        (name, s["path"], s["type"], s["default"], s["description"], s["examples"], s["url"]) for s in settings])
+    db.executemany("INSERT INTO crds VALUES(?,?,?,?,?,?,?)", [
+        (name, c["kind"], c["name"], c["group"], c["scope"], json.dumps(c["versions"]), c["url"]) for c in crds])
+    db.executemany("INSERT INTO crd_fields VALUES(?,?,?,?,?,?,?,?)", [(name, *f) for f in fields])
+    db.executemany("INSERT INTO docs VALUES(?,?,?,?,?,?)", [(name, *d) for d in docs])
+    crd_url = {c["name"]: c["url"] for c in crds}
+    db.executemany("INSERT INTO search VALUES(?,?,?,?,?)", [
+        *[(name, "setting", s["path"], f"{s['description']}\n{s['examples']}\n{s['default'] or ''}", s["url"])
+          for s in settings],
+        *[(name, "field", f"{f[0]} {f[3]}", f[6], crd_url[f[1]]) for f in fields],
+        *[(name, "doc", f"{d[0]} › {d[1]}" if d[1] and d[1] != d[0] else d[0], d[2], d[4] or d[3]) for d in docs]])
+    print(f"{name} {tool['version']}: {len(docs)} doc sections, {len(settings)} Helm settings, "
+          f"{len(crds)} CRDs, {len(fields)} CRD fields", file=sys.stderr)
 
 
 # ---------- commands ----------
 
 def connect(args):
-    if not Path(args.db).exists():
+    if not usable(args.db):
         raise SystemExit("Nothing collected yet. Run `python3 kubeyug_docs.py build` first.")
     db = sqlite3.connect(args.db)
     db.row_factory = sqlite3.Row
@@ -409,22 +485,24 @@ def tools(args):
         print(f"{t['title']} {t['version']} - {t['purpose']}\n  {info['install']}\n")
 
 
-def search(args):
-    words = re.findall(r"\w+", " ".join(args.words))
+def find(db, text, tool=None, what=None, limit=8, need_all=False):
+    words = re.findall(r"\w+", text)
     words = [w for w in words if w.lower() not in STOP_WORDS] or words
-    if not words:
-        raise SystemExit("Give at least one word to search for.")
-    db = connect(args)
     sql = ("SELECT tool, what, name, url, snippet(search, 3, '', '', ' … ', 24) AS text FROM search "
            "WHERE search MATCH ? AND (? IS NULL OR tool = ?) AND (? IS NULL OR what = ?) "
            # Name matches count for more. CRD fields are many and repetitive, so they rank lower.
            "ORDER BY bm25(search, 0, 0, 6.0, 1.0) * CASE what WHEN 'field' THEN 0.5 ELSE 1 END LIMIT ?")
     rows = []
-    for joiner in (" AND ", " OR "):  # entries with every word first, then entries with any of them
+    for joiner in (" AND ",) if need_all else (" AND ", " OR "):  # entries with every word come first
         query = joiner.join(f'"{w}"' for w in words)
-        for r in db.execute(sql, (query, args.tool, args.tool, args.what, args.what, args.limit)):
-            if len(rows) < args.limit and tuple(r)[:4] not in {tuple(x)[:4] for x in rows}:
+        for r in db.execute(sql, (query, tool, tool, what, what, limit)) if words else []:
+            if len(rows) < limit and tuple(r)[:4] not in {tuple(x)[:4] for x in rows}:
                 rows.append(r)
+    return rows
+
+
+def search(args):
+    rows = find(connect(args), " ".join(args.words), args.tool, args.what, args.limit)
     for r in rows:
         print(f"[{r['tool']}] {r['what']}: {r['name']}\n  {' '.join(r['text'].split())}\n  {r['url']}\n")
     if not rows:
@@ -471,34 +549,54 @@ def meets(version, constraint):
     return version >= (int(match[1]), int(match[2])) if match else None
 
 
-def check(args):
-    match = re.fullmatch(r"v?(\d+)\.(\d+)(\..*)?", args.version)
+def verdict(version, kube):
+    """Say whether a tool fits a Kubernetes version such as '1.37', going only by what its project publishes."""
+    if meets(tuple(map(int, version.split("."))), kube["chart_requires"]) is False:
+        return f"NO: the chart requires {kube['chart_requires']}"
+    if version in kube["tested"]:
+        return "yes: tested by the project"
+    if version in kube["supported"]:
+        return "supported, but not tested"
+    if kube["tested"]:
+        return f"UNKNOWN: tested only on {', '.join(kube['tested'])}"
+    return f"UNKNOWN: no tested list published, chart requires {kube['chart_requires']}"
+
+
+def minor_version(text):
+    match = re.fullmatch(r"v?(\d+\.\d+)(\..*)?", text)
     if not match:
         raise SystemExit("Give a Kubernetes version such as 1.37.")
-    wanted_version = f"{match[1]}.{match[2]}"
+    return match[1]
+
+
+def check(args):
+    version = minor_version(args.version)
     for t in connect(args).execute("SELECT * FROM tools"):
         kube = json.loads(t["info"])["kubernetes"]
-        installs = meets((int(match[1]), int(match[2])), kube["chart_requires"])
-        if installs is False:
-            verdict = f"NO: the chart requires {kube['chart_requires']}"
-        elif wanted_version in kube["tested"]:
-            verdict = "yes: tested by the project"
-        elif wanted_version in kube["supported"]:
-            verdict = "supported, but not tested"
-        elif kube["tested"]:
-            verdict = f"UNKNOWN: tested only on {', '.join(kube['tested'])}"
-        else:
-            verdict = f"UNKNOWN: no tested list published, chart requires {kube['chart_requires']}"
-        print(f"{t['title']} {t['version']}: {verdict}\n  {kube['source']}")
+        print(f"{t['title']} {t['version']}: {verdict(version, kube)}\n  {kube['source']}")
+
+
+def plan(args):
+    import planner
+    planner.run(args)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", default=str(HERE / "kubeyug-docs.db"))
+    parser.add_argument("--config", default=str(HERE / "tools.yaml"))
+    parser.add_argument("--recipes", default=str(HERE / "recipes.yaml"))
+    parser.add_argument("--cache", default=str(HERE / ".cache"))
     commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("plan")
+    p.add_argument("request", nargs="+")
+    p.add_argument("--kubernetes", help="the cluster's version, such as 1.37")
+    p.add_argument("--answer", action="append", default=[], metavar="NAME=VALUE")
+    p.add_argument("--out", help="also write the steps and files to this folder")
+    p.add_argument("--offline", action="store_true", help="don't look for newer releases")
+    p.set_defaults(run=plan)
     p = commands.add_parser("build")
-    p.add_argument("--config", default=str(HERE / "tools.yaml"))
-    p.add_argument("--cache", default=str(HERE / ".cache"))
+    p.add_argument("tools", nargs="*")
     p.set_defaults(run=build)
     commands.add_parser("tools").set_defaults(run=tools)
     p = commands.add_parser("search")

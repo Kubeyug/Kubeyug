@@ -1,0 +1,386 @@
+# How a request turns into install steps. `plan` reads this together with the collected docs.
+#
+# words      phrases in a request that select a tool or an option
+# after      tools to install first when they are in the same plan
+# with       turn the option on by itself when that tool is in the plan or already in the cluster
+# needs_api  an API group the option needs in the cluster first
+# values     Helm values. Every path must exist in the collected chart settings, or the build fails.
+# quote      must appear word for word in the source file, or the build fails
+# trial      server (the default) or client, for the trial run before an install
+# ${name}    an answer, taken from the request or from --answer name=value
+
+inputs:
+  domain:
+    ask: The public address, such as argocd.mycompany.com
+    placeholder: argocd.example.com
+    pattern: '\b((?:[a-z0-9-]+\.)+[a-z]{2,})\b'
+  email:
+    ask: An email address for expiry notices from Let's Encrypt
+    placeholder: you@example.com
+    pattern: '\b([\w.+-]+@[\w-]+\.[\w.-]+)\b'
+  storage:
+    ask: The disk size for metrics
+    placeholder: 50Gi
+    pattern: '\b(\d+)\s*(?:gi|gib|gb)\b'
+    format: '{}Gi'
+  retention:
+    ask: How long to keep metrics
+    placeholder: 10d
+    pattern: '\b(\d+)\s*-?\s*days?\b'
+    format: '{}d'
+  role_arn:
+    ask: The AWS role the tool should use
+    placeholder: arn:aws:iam::123456789012:role/external-secrets
+    pattern: '(arn:aws[\w-]*:iam::\d+:role/[\w+=,.@/-]+)'
+  region:
+    ask: The AWS region that holds the secrets
+    placeholder: us-east-1
+    pattern: '\b((?:us|eu|ap|sa|ca|me|af|il|mx)-[a-z]+-\d)\b'
+
+tools:
+  prometheus:
+    words: [kube-prometheus-stack, prometheus, grafana, alertmanager, monitoring stack, monitoring]
+    trial: client   # a server trial fails on a new cluster, because the chart uses its own CRDs
+    options:
+      storage:
+        title: Keep metrics on a persistent disk
+        words: [persistent storage, persistent disk, persistence, persistent, storage, disk, "gi", "gb"]
+        inputs: [storage]
+        values:
+          prometheus: {prometheusSpec: {storageSpec: {volumeClaimTemplate: {spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: "${storage}"}}}}}}}
+          grafana: {persistence: {enabled: true}}
+        source: operator
+        file: Documentation/platform/storage.md
+        quote: "Automatic provisioning of storage requires a `StorageClass`."
+        note: This needs a default StorageClass. Check with `kubectl get storageclass`.
+      retention:
+        title: Set how long metrics are kept
+        words: [retention, keep metrics, days, day]
+        inputs: [retention]
+        values: {prometheus: {prometheusSpec: {retention: "${retention}"}}}
+        source: chart
+        file: charts/kube-prometheus-stack/values.yaml
+        quote: "## How long to retain metrics"
+      high-availability:
+        title: Run two copies of Prometheus and Alertmanager
+        words: [highly available, high availability, ha, production]
+        values: {prometheus: {prometheusSpec: {replicas: 2}}, alertmanager: {alertmanagerSpec: {replicas: 2}}}
+        source: operator
+        file: Documentation/platform/high-availability.md
+        quote: "To run Prometheus in a highly available manner, two (or more) instances need to be running"
+      collect-all:
+        title: Collect metrics from every tool, not only this Helm release
+        words: [all namespaces, every namespace, collect everything, all metrics, all service monitors]
+        with: [cert-manager, argo-cd, external-secrets]
+        values:
+          prometheus:
+            prometheusSpec:
+              serviceMonitorSelectorNilUsesHelmValues: false
+              podMonitorSelectorNilUsesHelmValues: false
+              ruleSelectorNilUsesHelmValues: false
+              probeSelectorNilUsesHelmValues: false
+              scrapeConfigSelectorNilUsesHelmValues: false
+        source: chart
+        file: charts/kube-prometheus-stack/values.yaml
+        quote: "prometheus resource to be created with selectors based on values in the helm deployment,"
+      no-grafana:
+        title: Leave Grafana out
+        words: [without grafana, no grafana]
+        values: {grafana: {enabled: false}}
+        source: chart
+        file: charts/kube-prometheus-stack/values.yaml
+        quote: "## Using default values from https://github.com/grafana-community/helm-charts/blob/main/charts/grafana/values.yaml"
+    check: ["kubectl get prometheus,alertmanager,pods -n monitoring"]
+    first_use:
+      - title: Open Grafana
+        unless_option: no-grafana
+        text: Sign in as `admin` with the password the first command prints, at http://localhost:3000.
+        run:
+          - 'kubectl get secret prometheus-grafana -n monitoring -o jsonpath="{.data.admin-password}" | base64 --decode; echo'
+          - kubectl port-forward -n monitoring svc/prometheus-grafana 3000:80
+        source: grafana
+        file: charts/grafana/templates/NOTES.txt
+        quote: "user password by running:"
+
+  envoy-gateway:
+    words: [envoy gateway, envoy-gateway, envoy, gateway controller, gateway api, ingress controller, ingress-nginx, ingress nginx]
+    options:
+      high-availability:
+        title: Run two copies of the controller
+        words: [highly available, high availability, ha, production]
+        values: {deployment: {replicas: 2}, podDisruptionBudget: {minAvailable: 1}}
+        source: code
+        file: site/content/en/v1.10/install/install-helm.md
+        quote: "--set deployment.replicas=2"
+    check: ["kubectl wait --timeout=5m -n envoy-gateway-system deployment/envoy-gateway --for=condition=Available"]
+    first_use:
+      - title: Create a gateway for outside traffic
+        inputs: [domain]
+        unless_tool: cert-manager
+        text: This opens port 80 only. Ask for cert-manager as well to get HTTPS.
+        manifest: gateway.yaml
+        content: |
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: GatewayClass
+          metadata:
+            name: eg
+          spec:
+            controllerName: gateway.envoyproxy.io/gatewayclass-controller
+          ---
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: Gateway
+          metadata:
+            name: eg
+            namespace: envoy-gateway-system
+          spec:
+            gatewayClassName: eg
+            listeners:
+              - name: http
+                protocol: HTTP
+                port: 80
+                allowedRoutes:
+                  namespaces:
+                    from: All
+        source: code
+        file: examples/kubernetes/quickstart.yaml
+        quote: "controllerName: gateway.envoyproxy.io/gatewayclass-controller"
+      - title: Create a gateway for outside traffic
+        inputs: [domain]
+        if_tool: cert-manager
+        text: The HTTPS part starts working once cert-manager has issued the certificate, in a later step.
+        manifest: gateway.yaml
+        content: |
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: GatewayClass
+          metadata:
+            name: eg
+          spec:
+            controllerName: gateway.envoyproxy.io/gatewayclass-controller
+          ---
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: Gateway
+          metadata:
+            name: eg
+            namespace: envoy-gateway-system
+            annotations:
+              cert-manager.io/cluster-issuer: letsencrypt
+          spec:
+            gatewayClassName: eg
+            listeners:
+              - name: http
+                protocol: HTTP
+                port: 80
+                allowedRoutes:
+                  namespaces:
+                    from: All
+              - name: https
+                protocol: HTTPS
+                port: 443
+                hostname: ${domain}
+                allowedRoutes:
+                  namespaces:
+                    from: All
+                tls:
+                  mode: Terminate
+                  certificateRefs:
+                    - name: public-tls
+        source: code
+        file: examples/kubernetes/quickstart.yaml
+        quote: "controllerName: gateway.envoyproxy.io/gatewayclass-controller"
+      - title: Point your domain at the gateway
+        inputs: [domain]
+        text: Create a DNS record for `${domain}` with the address this prints.
+        run: ["kubectl get gateway eg -n envoy-gateway-system -o jsonpath='{.status.addresses[0].value}'"]
+        source: code
+        file: site/content/en/v1.10/tasks/quickstart.md
+        quote: "status.addresses[0].value"
+
+  cert-manager:
+    words: [cert-manager, cert manager, certmanager, "let's encrypt", letsencrypt, tls certificates, certificates, certificate, https]
+    after: [prometheus, envoy-gateway]
+    values: {crds: {enabled: true}}
+    options:
+      high-availability:
+        title: Run enough copies to survive losing a node
+        words: [highly available, high availability, ha, production]
+        values: {replicaCount: 2, webhook: {replicaCount: 3}, cainjector: {replicaCount: 2}}
+        source: site
+        file: content/docs/installation/best-practice.md
+        quote: "In production we recommend the following `replicaCount` parameters:"
+      metrics:
+        title: Let Prometheus collect its metrics
+        words: [prometheus metrics, metrics, monitored]
+        with: [prometheus]
+        needs_api: monitoring.coreos.com
+        values: {prometheus: {servicemonitor: {enabled: true}}}
+        source: code
+        file: deploy/charts/cert-manager/values.yaml
+        quote: "Create a ServiceMonitor to add cert-manager to Prometheus."
+      gateway:
+        title: Issue certificates for gateways
+        words: [gateway api certificates]
+        with: [envoy-gateway]
+        needs_api: gateway.networking.k8s.io
+        values: {config: {gatewayAPI: {enabled: true}}}
+        source: site
+        file: content/docs/usage/gateway.md
+        quote: "To enable the Gateway API support, use the [file-based"
+    check: [kubectl rollout status deployment/cert-manager-webhook -n cert-manager --timeout=5m, kubectl get pods -n cert-manager]
+    first_use:
+      - title: Issue the certificate with Let's Encrypt
+        if_tool: envoy-gateway
+        inputs: [email, domain]
+        text: The domain must already point at the gateway. `READY` turns to `True` when the certificate is issued.
+        manifest: issuer.yaml
+        content: |
+          apiVersion: cert-manager.io/v1
+          kind: ClusterIssuer
+          metadata:
+            name: letsencrypt
+          spec:
+            acme:
+              server: https://acme-v02.api.letsencrypt.org/directory
+              email: ${email}
+              privateKeySecretRef:
+                name: letsencrypt-account-key
+              solvers:
+                - http01:
+                    gatewayHTTPRoute:
+                      parentRefs:
+                        - name: eg
+                          namespace: envoy-gateway-system
+                          kind: Gateway
+                          sectionName: http
+        run: [kubectl get certificate -n envoy-gateway-system]
+        source: site
+        file: content/docs/configuration/acme/http01/README.md
+        quote: "gatewayHTTPRoute:"
+      - title: Create an issuer
+        unless_tool: envoy-gateway
+        text: cert-manager issues nothing until you add an Issuer or ClusterIssuer. The linked page shows one for each certificate authority.
+        source: site
+        file: content/docs/configuration/README.md
+        quote: "Issuer"
+
+  external-secrets:
+    words: [external secrets operator, external-secrets, external secrets, eso]
+    after: [prometheus]
+    options:
+      high-availability:
+        title: Run two copies of each part
+        words: [highly available, high availability, ha, production]
+        values: {replicaCount: 2, leaderElect: true, webhook: {replicaCount: 2}, certController: {replicaCount: 2}}
+        source: chart
+        file: deploy/charts/external-secrets/values.yaml
+        quote: "Should be enabled when replicaCount or certController.replicaCount is greater than 1."
+      metrics:
+        title: Let Prometheus collect its metrics
+        words: [prometheus metrics, metrics, monitored]
+        with: [prometheus]
+        needs_api: monitoring.coreos.com
+        values: {serviceMonitor: {enabled: true}}
+        source: chart
+        file: deploy/charts/external-secrets/values.yaml
+        quote: "Specifies whether to create a ServiceMonitor resource for collecting Prometheus metrics"
+      aws:
+        title: Read secrets from AWS Secrets Manager with an EKS role
+        words: [aws secrets manager, aws secret manager, secrets manager, irsa, eks role, aws]
+        inputs: [role_arn, region]
+        values: {serviceAccount: {annotations: {eks.amazonaws.com/role-arn: "${role_arn}"}}}
+        source: code
+        file: docs/provider/aws-access.md
+        quote: "eks.amazonaws.com/role-arn:"
+        note: Every namespace can use this role through the store below. Limit what the role may read.
+    check: [kubectl rollout status deployment/external-secrets-webhook -n external-secrets --timeout=5m, kubectl get pods -n external-secrets]
+    first_use:
+      - title: Connect AWS Secrets Manager
+        if_option: aws
+        inputs: [region]
+        text: The store is ready when `STATUS` says `Valid`.
+        manifest: secret-store.yaml
+        content: |
+          apiVersion: external-secrets.io/v1
+          kind: ClusterSecretStore
+          metadata:
+            name: aws-secrets-manager
+          spec:
+            provider:
+              aws:
+                service: SecretsManager
+                region: ${region}
+        run: [kubectl get clustersecretstore aws-secrets-manager]
+        source: code
+        file: docs/provider/aws-secrets-manager.md
+        quote: "A `SecretStore` points to AWS Secrets Manager"
+      - title: Connect your secret store
+        unless_option: aws
+        text: External Secrets copies nothing until you add a SecretStore and an ExternalSecret. The linked page shows both, and the docs have a page for each provider.
+        source: code
+        file: docs/introduction/getting-started.md
+        quote: "### Create your first SecretStore"
+
+  argo-cd:
+    words: [argo cd, argo-cd, argocd, argo, gitops]
+    after: [prometheus, envoy-gateway, cert-manager]
+    open_settings: [configs.params]
+    options:
+      high-availability:
+        title: Run in high-availability mode
+        words: [highly available, high availability, ha, production]
+        values: {redis-ha: {enabled: true}, controller: {replicas: 1}, server: {replicas: 2}, repoServer: {replicas: 2}, applicationSet: {replicas: 2}}
+        source: chart
+        file: charts/argo-cd/README.md
+        quote: "### HA mode without autoscaling"
+        note: This needs at least three worker nodes.
+      metrics:
+        title: Let Prometheus collect its metrics
+        words: [prometheus metrics, metrics, monitored]
+        with: [prometheus]
+        needs_api: monitoring.coreos.com
+        values:
+          controller: {metrics: {enabled: true, serviceMonitor: {enabled: true}}}
+          server: {metrics: {enabled: true, serviceMonitor: {enabled: true}}}
+          repoServer: {metrics: {enabled: true, serviceMonitor: {enabled: true}}}
+          applicationSet: {metrics: {enabled: true, serviceMonitor: {enabled: true}}}
+        source: chart
+        file: charts/argo-cd/README.md
+        quote: "The ServiceMonitors and the application controller PrometheusRule render only when Helm knows the Prometheus Operator API"
+      gateway:
+        title: Publish the web interface through the gateway
+        words: [httproute, behind a gateway, through a gateway, behind the gateway, through the gateway]
+        with_all: [envoy-gateway, cert-manager]
+        needs_api: gateway.networking.k8s.io
+        inputs: [domain]
+        values:
+          global: {domain: "${domain}"}
+          configs: {params: {server.insecure: true}}
+          server: {httproute: {enabled: true, parentRefs: [{name: eg, namespace: envoy-gateway-system, sectionName: https}]}}
+        source: code
+        file: docs/operator-manual/ingress.md
+        quote: "If your security requirements allow it, the Argo CD API server can be run with TLS disabled"
+        note: HTTPS ends at the gateway, so traffic from there to Argo CD is not encrypted. This expects a gateway named `eg` with an HTTPS listener named `https`.
+      no-sso:
+        title: Leave out single sign-on (Dex)
+        words: [without dex, no dex, without sso, no sso]
+        values: {dex: {enabled: false}}
+        source: chart
+        file: charts/argo-cd/README.md
+        quote: "dex:"
+    check: [kubectl rollout status deployment/argocd-server -n argocd --timeout=5m, kubectl get pods -n argocd]
+    first_use:
+      - title: Sign in
+        if_option: gateway
+        text: Open https://${domain} and sign in as `admin` with the password this prints. Change it, then delete the secret.
+        run: ['kubectl get secret argocd-initial-admin-secret -n argocd -o jsonpath="{.data.password}" | base64 --decode; echo']
+        source: code
+        file: docs/getting_started.md
+        quote: "clear text in the field `password` in a secret named `argocd-initial-admin-secret`"
+      - title: Sign in
+        unless_option: gateway
+        text: Open https://localhost:8080 and sign in as `admin` with the password the first command prints. Your browser will warn about the self-signed certificate. Change the password, then delete the secret.
+        run:
+          - 'kubectl get secret argocd-initial-admin-secret -n argocd -o jsonpath="{.data.password}" | base64 --decode; echo'
+          - kubectl port-forward svc/argocd-server -n argocd 8080:443
+        source: code
+        file: docs/getting_started.md
+        quote: "clear text in the field `password` in a secret named `argocd-initial-admin-secret`"
